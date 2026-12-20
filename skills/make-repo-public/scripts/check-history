@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Check a repository's whole history before it goes public.
+
+Usage: check-history <repo> [--private PATH]... [--pattern NAME=REGEX]...
+
+Scans every commit reachable from any ref:
+  - each commit's tree for a private PATH (a file or directory);
+  - each commit message, annotated tag message, author, committer and tagger,
+    and ref name for a home path (/home/<user>, /Users/<user>, ~/), a path
+    under a private PATH (such as docs/plan.md, not the bare word docs), and
+    each named pattern.
+
+A hit prints its location and the rule's name, never the text it matched:
+  hit commit/<sha>/tree private-path docs
+  hit commit/<sha>/message line 3 home-path
+  hit ref@<sha> pattern client
+
+Exit 0 clean, 6 on any hit, 5 when the repository cannot be read, 2 on a
+usage error.
+"""
+import re
+import subprocess
+import sys
+
+MAX_LINES = 200
+
+
+def usage(msg):
+    print(f"check-history: {msg}", file=sys.stderr)
+    print("usage: check-history <repo> [--private PATH]... [--pattern NAME=REGEX]...", file=sys.stderr)
+    sys.exit(2)
+
+
+def parse(argv):
+    repo, private, patterns = None, [], []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--private", "--pattern"):
+            if i + 1 >= len(argv):
+                usage(f"{a} needs a value")
+            v = argv[i + 1]
+            i += 2
+            if a == "--private":
+                v = v.strip("/")
+                if not v:
+                    usage("--private needs a path")
+                private.append(v)
+            else:
+                name, sep, rx = v.partition("=")
+                if not sep or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or not rx:
+                    usage("--pattern takes NAME=REGEX, NAME of letters, digits, - and _")
+                try:
+                    patterns.append((name, re.compile(rx)))
+                except re.error as e:
+                    usage(f"pattern {name} does not compile: {e}")
+        elif a.startswith("-"):
+            usage(f"unknown option {a}")
+        elif repo is None:
+            repo = a
+            i += 1
+        else:
+            usage("one repository only")
+    if repo is None:
+        usage("no repository given")
+    return repo, private, patterns
+
+
+def git(repo, *args):
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True)
+    if r.returncode != 0:
+        err = r.stderr.decode(errors="replace").strip().splitlines()
+        print(f"check-history: git {args[0]} failed: {err[-1] if err else r.returncode}", file=sys.stderr)
+        sys.exit(5)
+    return r.stdout.decode(errors="replace")
+
+
+def main():
+    repo, private, patterns = parse(sys.argv[1:])
+    git(repo, "rev-parse", "--git-dir")
+
+    home = re.compile(r"/home/[^/\s]+|/Users/[^/\s]+|(?<![\w.-])~/")
+    under = [(p, re.compile(r"(?<![\w.-])" + re.escape(p) + r"/\S")) for p in private]
+    text_rules = [("home-path", home)] + [(f"private-path {p}", rx) for p, rx in under] \
+        + [(f"pattern {n}", rx) for n, rx in patterns]
+    name_rules = [("home-path", home)] + [(f"pattern {n}", rx) for n, rx in patterns]
+
+    hits = []
+
+    def scan_text(location, text, rules):
+        for n, line in enumerate(text.splitlines(), 1):
+            for rule, rx in rules:
+                if rx.search(line):
+                    hits.append(f"hit {location} line {n} {rule}")
+
+    def scan_name(location, text, rules):
+        for rule, rx in rules:
+            if rx.search(text):
+                hits.append(f"hit {location} {rule}")
+
+    refs = [l.split("\0", 1) for l in git(repo, "for-each-ref", "--format=%(objectname)%00%(refname)").splitlines() if l]
+    for sha, name in refs:
+        scan_name(f"ref@{sha}", name, name_rules)
+
+    commits = git(repo, "rev-list", "--all").split() if refs else []
+    for sha in commits:
+        if private and git(repo, "ls-tree", "-r", "--name-only", sha, "--", *private).strip():
+            found = [p for p in private if git(repo, "ls-tree", "-r", "--name-only", sha, "--", p).strip()]
+            for p in found:
+                hits.append(f"hit commit/{sha}/tree private-path {p}")
+
+    if commits:
+        log = git(repo, "log", "--all", "--format=%H%x00%an <%ae>%x00%cn <%ce>%x00%B%x1e")
+        for rec in log.split("\x1e"):
+            rec = rec.lstrip("\n")
+            if not rec:
+                continue
+            sha, author, committer, body = rec.split("\0", 3)
+            scan_name(f"commit/{sha}/identity", author + "\n" + committer, [(f"pattern {n}", rx) for n, rx in patterns])
+            scan_text(f"commit/{sha}/message", body, text_rules)
+
+    tags = git(repo, "for-each-ref", "refs/tags",
+               "--format=%(objectname)%00%(objecttype)%00%(taggername) %(taggeremail)%00%(contents)%1e")
+    for rec in tags.split("\x1e"):
+        rec = rec.lstrip("\n")
+        if not rec:
+            continue
+        sha, kind, tagger, body = rec.split("\0", 3)
+        if kind != "tag":
+            continue
+        scan_name(f"tag/{sha}/identity", tagger, [(f"pattern {n}", rx) for n, rx in patterns])
+        scan_text(f"tag/{sha}/message", body, text_rules)
+
+    if not hits:
+        print(f"clean: {len(commits)} commits and {len(refs)} refs checked")
+        return 0
+    for h in hits[:MAX_LINES]:
+        print(h)
+    if len(hits) > MAX_LINES:
+        print(f"... and {len(hits) - MAX_LINES} more hits")
+    print(f"{len(hits)} hits in {len(commits)} commits and {len(refs)} refs")
+    return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main())
