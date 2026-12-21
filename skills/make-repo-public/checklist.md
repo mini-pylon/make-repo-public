@@ -48,10 +48,12 @@ git filter-repo --replace-message <expressions-file>  # when a message leaks: li
 CH "$TMPDIR/public" --private docs                    # must exit 0
 ```
 
-`--replace-message` is the operator-visible fix for a message hit; read the
-hit's commit with `git show -s` and write an expression for that text.
-Do not paste the leaked text into the report or the expressions file's
-commit; the file stays in `$TMPDIR`. For a fresh start instead:
+`--replace-message` is the operator-visible fix for a message hit; have
+the operator inspect the flagged commit locally and write the
+`<expressions-file>` in `$TMPDIR` (or apply a rule-based `regex:` pattern)
+so raw secret values never enter agent context. Do not paste leaked text
+into the report or commit the expressions file; it stays in `$TMPDIR`.
+For a fresh start instead:
 `git checkout --orphan fresh && git commit -m "Initial commit"` after
 removing the private paths, then check it the same way.
 
